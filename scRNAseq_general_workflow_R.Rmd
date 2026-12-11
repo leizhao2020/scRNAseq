@@ -1,0 +1,408 @@
+---
+title: "scRNAseq workflow"
+output: html_document
+date: "2026-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#install packages
+```{r}
+install.packages('Seurat')
+install.packages('tidyverse')
+
+# sudo apt-get install libhdf5-dev
+
+install.packages("hdf5r", type = "binary")
+
+# if (!require("BiocManager", quietly = TRUE))
+#   install.packages("BiocManager")
+# 
+# 
+# BiocManager::install("Seurat")
+
+
+install.packages(c("cachem", "digest", "backports", "askpass", "plyr", "otel", "ps"), type = "binary")
+
+
+options(repos = c(CRAN = "https://cloud.r-project.org"),
+        download.file.method = "wininet")
+install.packages("remotes")
+
+remotes::install_github("chris-mcginnis-ucsf/DoubletFinder")
+
+```
+
+
+#load library
+```{r}
+library(Seurat)
+library(tidyverse)
+library(DoubletFinder)
+library(ggplot2)
+#library(hdf5r)
+```
+
+#load raw data, RABIDseq OE2/pt2
+```{r}
+cts = Read10X_h5(filename = 'raw_feature_bc_matrix.h5')
+
+#only have gene expression data
+str(cts)
+
+#cts = data.OE2       #count matrix
+head(cts)
+```
+
+#read mtx file
+```{r}
+cts <- ReadMtx(mtx = "E:/OE1_outs/outs/raw_feature_bc_matrix/matrix.mtx.gz", features = "E:/OE1_outs/outs/raw_feature_bc_matrix/features.tsv.gz", cells = "E:/OE1_outs/outs/raw_feature_bc_matrix/barcodes.tsv.gz")
+
+cts[1:10, 1:10]
+
+
+```
+
+
+#Seurat object
+```{r}
+OE2.seurat.obj = CreateSeuratObject(counts = cts, min.cells = 3, min.features = 200)
+str(OE2.seurat.obj)
+OE2.seurat.obj
+
+```
+
+
+# 1. QC
+# check mitochrondria gene reads
+```{r}
+View(OE2.seurat.obj@meta.data)
+
+OE2.seurat.obj[['percent.mt']] = PercentageFeatureSet(OE2.seurat.obj, pattern = '^MT-')
+
+View(OE2.seurat.obj@meta.data)
+
+#visulization
+VlnPlot(OE2.seurat.obj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+FeatureScatter(OE2.seurat.obj, feature1 = "nCount_RNA", feature2 = "nFeature_RNA") +
+  geom_smooth(method = "lm")
+```
+
+# 2 filtering
+```{r}
+# OE2.seurat.obj = subset(OE2.seurat.obj, subset = nFeature_RNA >200 & nFeature_RNA <2500 & percent.mt <5)
+OE2.seurat.obj = subset(OE2.seurat.obj, subset = nCount_RNA >200 & nFeature_RNA >500 & percent.mt <10)
+View(OE2.seurat.obj@meta.data)
+```
+
+
+
+#3 Normalize
+```{r}
+OE2.seurat.obj = NormalizeData(OE2.seurat.obj, normalization.method = "LogNormalize", scale.factor = 10000)
+str(OE2.seurat.obj) # check commands and params
+```
+# 4 identify highly variable features
+```{r}
+OE2.seurat.obj <- FindVariableFeatures(OE2.seurat.obj, selection.method = "vst", nfeatures = 2000)
+
+top = head(VariableFeatures(OE2.seurat.obj), 20)
+
+plot1 = VariableFeaturePlot(OE2.seurat.obj)
+LabelPoints(plot = plot1, points = top, repel = TRUE)
+
+```
+# 5 scale
+```{r}
+# all.gene = rownames(OE2.seurat.obj)
+# 
+# rm(cts, data.OE2) # Remove large intermediate objects you no longer need
+# gc() # Force R to release unused memory back to the OS
+# 
+# OE2.seurat.obj <- ScaleData(OE2.seurat.obj, features = all.gene)
+# Error: cannot allocate vector of size 28.8 Gb
+# By default, ScaleData() only scales VariableFeatures(obj). If you passed features = rownames(obj), remove that argument to scale only the top 2,000 variable genes
+
+OE2.seurat.obj <- ScaleData(OE2.seurat.obj)
+
+str(OE2.seurat.obj)
+```
+# 6 perform linear dimensionality reduction
+
+```{r}
+OE2.seurat.obj <- RunPCA(OE2.seurat.obj, features = VariableFeatures(object = OE2.seurat.obj))
+```
+
+# visualize PCA results
+```{r}
+print(OE2.seurat.obj[["pca"]], dims = 1:5, nfeatures =5)
+
+DimHeatmap(OE2.seurat.obj, dim =1, cells = 500, balanced = TRUE)
+```
+
+# determine dimension of the data
+```{r}
+ElbowPlot(OE2.seurat.obj)
+```
+
+
+# 7 clustering
+
+```{r}
+OE2.seurat.obj <- FindNeighbors(OE2.seurat.obj, dims = 1:15)
+```
+# resolution
+
+```{r}
+OE2.seurat.obj <- FindClusters(OE2.seurat.obj, resolution = c(0.1,0.3,0.5,0.7,1))
+View(OE2.seurat.obj@meta.data)
+
+DimPlot(OE2.seurat.obj, group.by = "RNA_snn_res.0.7", label = TRUE)
+```
+
+
+#setting identity of clusters
+
+```{r}
+Idents(OE2.seurat.obj) <- "RNA_snn_res.0.7"
+Idents(OE2.seurat.obj)
+```
+
+
+
+
+```{r}
+OE2.seurat.obj <- RunUMAP(OE2.seurat.obj, dims = 1:15)
+
+DimPlot(OE2.seurat.obj, reduction = "umap")
+```
+
+
+# DoubletFinder
+#cannot work on integrated data, merge data, need to perform seperately then integrate/merge
+#default pN=0.25
+#pK identification, no ground truth
+```{r}
+sweep.res.list_OE2 = paramSweep(OE2.seurat.obj, PCs = 1:15, sct = FALSE)
+sweep.stats_OE2 = summarizeSweep(sweep.res.list_OE2, GT = FALSE)
+bcmvn_OE2 = find.pK(sweep.stats_OE2)
+
+
+ggplot(bcmvn_OE2, aes(pK, BCmetric, group = 1)) + geom_point() + geom_line()
+```
+
+
+```{r}
+pK <- bcmvn_OE2 %>% #select pK corresponse to the max bcmvn to optimize
+  filter(BCmetric == max(BCmetric)) %>%
+  select(pK)
+
+pK <- as.numeric(as.character(pK))
+class(pK)
+```
+
+
+#Homotypic doublet proportion estimate
+
+```{r}
+annotations <- OE2.seurat.obj@meta.data$seurat_clusters
+homotypic.prop <- modelHomotypic(annotations) #
+nExp_poi <- round(0.075*nrow(OE2.seurat.obj@meta.data)) 
+#assume 7.5% doublet formation rate-tailor, estimate depend on recover_number_of_cells / load_number_of_cells, by 10x
+
+nExp_poi.adj <- round(nExp_poi*(1-homotypic.prop))
+class(nExp_poi.adj)
+```
+
+#run doubletfinder
+
+```{r}
+OE2.seurat.obj <- doubletFinder(OE2.seurat.obj, PCs = 1:15, pN =0.25, pK = pK, nExp = nExp_poi.adj, reuse.pANN = NULL, sct = FALSE)
+
+
+```
+#visualize doublets
+
+```{r}
+View(OE2.seurat.obj@meta.data)
+names(OE2.seurat.obj@meta.data)
+
+DimPlot(OE2.seurat.obj, reduction = 'umap', group.by = 'DF.classifications_0.25_0.05_165')
+
+
+```
+#number of singlets and doublets
+```{r}
+table(OE2.seurat.obj@meta.data$DF.classifications_0.25_0.05_165)
+```
+
+
+#filter doublets
+
+```{r}
+OE2.seurat.obj <- subset(OE2.seurat.obj, subset = OE2.seurat.obj@meta.data$DF.classifications_0.25_0.05_165 == "Singlet")
+View(OE2.seurat.obj@meta.data)
+```
+
+
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
